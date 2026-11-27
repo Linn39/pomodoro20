@@ -31,10 +31,36 @@ final class WatchAppDelegate: NSObject, WKApplicationDelegate {
     func handle(_ backgroundTasks: Set<WKRefreshBackgroundTask>) {
         for task in backgroundTasks {
             if task is WKApplicationRefreshBackgroundTask {
-                WatchReminderController.shared.refresh()
+                let completion = BackgroundRefreshCompletion(task: task)
+                task.expirationHandler = { completion.finish() }
+                WatchReminderController.shared.refresh {
+                    completion.finish()
+                }
+            } else {
+                task.setTaskCompletedWithSnapshot(false)
             }
-            task.setTaskCompletedWithSnapshot(false)
         }
+    }
+}
+
+/// Completes a background task once, including if its runtime expires while scheduling.
+private final class BackgroundRefreshCompletion {
+    private let lock = NSLock()
+    private var task: WKRefreshBackgroundTask?
+
+    init(task: WKRefreshBackgroundTask) {
+        self.task = task
+    }
+
+    func finish() {
+        lock.lock()
+        let task = self.task
+        self.task = nil
+        lock.unlock()
+
+        guard let task else { return }
+        task.expirationHandler = nil
+        task.setTaskCompletedWithSnapshot(false)
     }
 }
 
@@ -108,12 +134,12 @@ final class WatchReminderController: ObservableObject {
         refresh()
     }
 
-    func refresh() {
+    func refresh(completion: (() -> Void)? = nil) {
         let date = Date()
         now = date
         delivery.refreshAuthorizationStatus()
         guard var engine else {
-            delivery.schedule(events: [], settings: nil, after: date)
+            delivery.schedule(events: [], settings: nil, after: date, completion: completion)
             return
         }
         let events = engine.advance(to: date)
@@ -124,7 +150,7 @@ final class WatchReminderController: ObservableObject {
         for event in events where event.kind == .breakEnded && date.timeIntervalSince(event.date) < 2 {
             playBreakEndHaptic(for: event.date)
         }
-        scheduleProjectedEvents(after: date)
+        scheduleProjectedEvents(after: date, completion: completion)
     }
 
     func tick() {
@@ -196,7 +222,7 @@ final class WatchReminderController: ObservableObject {
         WKInterfaceDevice.current().play(.success)
     }
 
-    private func scheduleProjectedEvents(after date: Date) {
+    private func scheduleProjectedEvents(after date: Date, completion: (() -> Void)? = nil) {
         guard let engine else { return }
         deliveryIssue = nil
         let horizon = date.addingTimeInterval(7 * 24 * 60 * 60)
@@ -208,7 +234,7 @@ final class WatchReminderController: ObservableObject {
             activeReminderDue = nil
         }
         let lastQueued = delivery.schedule(events: events, settings: engine.settings, after: date,
-                                           activeReminderDue: activeReminderDue)
+                                           activeReminderDue: activeReminderDue, completion: completion)
         var refreshDelay: TimeInterval
         if let lastQueued {
             let halfCoverage = lastQueued.timeIntervalSince(date) / 2

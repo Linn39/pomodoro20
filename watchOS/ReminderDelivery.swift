@@ -20,6 +20,7 @@ final class ReminderDelivery: NSObject, UNUserNotificationCenterDelegate {
     var onAuthorizationStatus: ((UNAuthorizationStatus) -> Void)?
     var onSchedulingError: (() -> Void)?
     private var scheduleRevision = 0
+    private var schedulingCompletions: [() -> Void] = []
 
     func configure(snoozeMinutes: Int) {
         let center = UNUserNotificationCenter.current()
@@ -48,7 +49,8 @@ final class ReminderDelivery: NSObject, UNUserNotificationCenterDelegate {
 
     @discardableResult
     func schedule(events: [ReminderEvent], settings: AppSettings?, after now: Date,
-                  activeReminderDue: Date? = nil) -> Date? {
+                  activeReminderDue: Date? = nil, completion: (() -> Void)? = nil) -> Date? {
+        if let completion { schedulingCompletions.append(completion) }
         scheduleRevision += 1
         let revision = scheduleRevision
         let boundaries = settings.map(boundaryRequests(for:)) ?? []
@@ -78,7 +80,8 @@ final class ReminderDelivery: NSObject, UNUserNotificationCenterDelegate {
 
                 // Calendar triggers repeat weekly, so window boundaries remain covered
                 // even when watchOS delays a background refresh.
-                for request in boundaries.prefix(60) { self.add(request, to: center) }
+                let group = DispatchGroup()
+                for request in boundaries.prefix(60) { self.add(request, to: center, group: group) }
                 for (index, event) in transient.enumerated() {
                     guard let settings else { continue }
                     let content = self.content(for: event, settings: settings)
@@ -86,16 +89,24 @@ final class ReminderDelivery: NSObject, UNUserNotificationCenterDelegate {
                         timeInterval: max(1, event.date.timeIntervalSinceNow), repeats: false)
                     let request = UNNotificationRequest(identifier: "\(Identifier.prefix)\(index)",
                                                         content: content, trigger: trigger)
-                    self.add(request, to: center)
+                    self.add(request, to: center, group: group)
+                }
+                group.notify(queue: .main) {
+                    guard self.scheduleRevision == revision else { return }
+                    let completions = self.schedulingCompletions
+                    self.schedulingCompletions.removeAll()
+                    completions.forEach { $0() }
                 }
             }
         }
         return transient.last?.date
     }
 
-    private func add(_ request: UNNotificationRequest, to center: UNUserNotificationCenter) {
+    private func add(_ request: UNNotificationRequest, to center: UNUserNotificationCenter, group: DispatchGroup) {
+        group.enter()
         center.add(request) { [weak self] error in
             if error != nil { self?.onSchedulingError?() }
+            group.leave()
         }
     }
 

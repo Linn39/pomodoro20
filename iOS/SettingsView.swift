@@ -178,7 +178,6 @@ struct SettingsView: View {
                     WatchSyncStatusView(sync: model.sync)
                 }
             }
-            .navigationTitle("promodoro20")
             .sheet(item: $editingPlan) { plan in
                 PlanEditor(plan: plan, onSave: savePlan)
             }
